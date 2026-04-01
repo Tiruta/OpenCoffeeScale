@@ -1,14 +1,29 @@
 """
-Train an EfficientNet-B0 classifier to detect defective green coffee beans.
+Train an EfficientNet-B0 classifier to detect and classify coffee bean defects.
 
-Dataset layout expected:
-    data/
-        defect/   <- images of defective beans
-        good/     <- images of good beans
+Two dataset formats are supported:
+
+  1. Folder-per-class (default):
+        data/
+            normal/    <- defect-free beans
+            burnt/     <- overroasted beans
+            frag/      <- bean fragments
+            quaker/    <- underdeveloped beans
+            insect/    <- insect-damaged beans
+            mold/      <- mold-damaged beans
+            under/     <- underroasted beans
+
+  2. CSV + flat image directory (RoastedCoffeeDefectDataset format):
+        python train.py --csv beans.csv --img_dir data/images/
+
+     The CSV must have at minimum two columns:
+       img_name      — filename of the image
+       defect_class  — one of: normal, burnt, frag, quaker, insect, mold, under
 
 Usage:
     python train.py
     python train.py --data_dir /path/to/data --epochs 20 --batch_size 32
+    python train.py --csv beans.csv --img_dir data/ --epochs 20
 """
 
 import argparse
@@ -19,8 +34,9 @@ import time
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Dataset, random_split
 from torchvision import datasets, models, transforms
+from PIL import Image
 from sklearn.metrics import classification_report, confusion_matrix
 import matplotlib
 matplotlib.use("Agg")
@@ -28,7 +44,6 @@ import matplotlib.pyplot as plt
 from tqdm import tqdm
 
 # ── constants ──────────────────────────────────────────────────────────────────
-CLASSES = ["defect", "good"]
 IMG_SIZE = 224
 MEAN = [0.485, 0.456, 0.406]   # ImageNet stats
 STD  = [0.229, 0.224, 0.225]
@@ -52,41 +67,102 @@ def get_transforms():
     return train_tf, val_tf
 
 
-def load_datasets(data_dir, train_split=0.8):
+# ── CSV dataset ────────────────────────────────────────────────────────────────
+
+class CsvCoffeeBeanDataset(Dataset):
+    """
+    Dataset that loads images from a flat directory using a CSV annotation file.
+    Compatible with the RoastedCoffeeDefectDataset format.
+    """
+
+    def __init__(self, csv_path: str, img_dir: str, transform=None):
+        import pandas as pd
+        df = pd.read_csv(csv_path)
+
+        required = {"img_name", "defect_class"}
+        if not required.issubset(df.columns):
+            raise ValueError(f"CSV must contain columns: {required}. Found: {set(df.columns)}")
+
+        self.img_dir   = img_dir
+        self.transform = transform
+
+        # Sort classes for deterministic label indices
+        self.classes      = sorted(df["defect_class"].unique().tolist())
+        self.class_to_idx = {c: i for i, c in enumerate(self.classes)}
+
+        self.samples = [
+            (os.path.join(img_dir, row["img_name"]),
+             self.class_to_idx[row["defect_class"]])
+            for _, row in df.iterrows()
+        ]
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        path, label = self.samples[idx]
+        image = Image.open(path).convert("RGB")
+        if self.transform:
+            image = self.transform(image)
+        return image, label
+
+
+# ── data loading ───────────────────────────────────────────────────────────────
+
+def load_datasets(data_dir=None, train_split=0.8, csv_path=None, img_dir=None):
     train_tf, val_tf = get_transforms()
 
-    # Load full dataset with train transforms first to get labels, then split
-    full = datasets.ImageFolder(data_dir, transform=train_tf)
+    if csv_path:
+        # CSV mode: flat directory + annotation file
+        full_train = CsvCoffeeBeanDataset(csv_path, img_dir, transform=train_tf)
+        full_val   = CsvCoffeeBeanDataset(csv_path, img_dir, transform=val_tf)
+        classes    = full_train.classes
+    else:
+        # Folder mode: one sub-directory per class
+        full_train = datasets.ImageFolder(data_dir, transform=train_tf)
+        full_val   = datasets.ImageFolder(data_dir, transform=val_tf)
+        classes    = full_train.classes
 
-    n_train = int(len(full) * train_split)
-    n_val   = len(full) - n_train
-    train_ds, val_ds = random_split(full, [n_train, n_val],
-                                    generator=torch.Generator().manual_seed(42))
+    n_total = len(full_train)
+    n_train = int(n_total * train_split)
+    n_val   = n_total - n_train
 
-    # Apply val transforms to the validation subset
-    val_ds.dataset = copy.deepcopy(full)
-    val_ds.dataset.transform = val_tf
+    # Use the same random indices for both train and val datasets so transforms differ
+    generator = torch.Generator().manual_seed(42)
+    indices   = torch.randperm(n_total, generator=generator).tolist()
+    train_indices = indices[:n_train]
+    val_indices   = indices[n_train:]
 
-    print(f"Dataset: {len(full)} images  |  train={n_train}  val={n_val}")
-    print(f"Classes: {full.classes}")
-    return train_ds, val_ds, full.classes
+    from torch.utils.data import Subset
+    train_ds = Subset(full_train, train_indices)
+    val_ds   = Subset(full_val,   val_indices)
+
+    print(f"Dataset: {n_total} images  |  train={n_train}  val={n_val}")
+    print(f"Classes: {classes}")
+    return train_ds, val_ds, classes
 
 
-def build_model(num_classes=2, freeze_backbone=True):
+# ── model ──────────────────────────────────────────────────────────────────────
+
+def build_model(num_classes: int, freeze_backbone=True):
     model = models.efficientnet_b0(weights=models.EfficientNet_B0_Weights.DEFAULT)
 
     if freeze_backbone:
         for param in model.parameters():
             param.requires_grad = False
 
-    # Replace classifier head
     in_features = model.classifier[1].in_features
     model.classifier = nn.Sequential(
         nn.Dropout(p=0.3, inplace=True),
         nn.Linear(in_features, num_classes),
     )
+    # RPi4 deployment tip: after training, export with torch.onnx.export() and apply
+    # INT8 dynamic quantization (torch.quantization.quantize_dynamic) to cut inference
+    # latency by ~2–3× and halve the model's memory footprint on ARM Cortex-A72.
     return model
 
+
+# ── training loop ──────────────────────────────────────────────────────────────
 
 def train_one_epoch(model, loader, criterion, optimizer, device):
     model.train()
@@ -143,17 +219,34 @@ def plot_history(history, out_dir):
     print(f"Saved training curves → {path}")
 
 
+# ── main ───────────────────────────────────────────────────────────────────────
+
 def main(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
     os.makedirs(args.output_dir, exist_ok=True)
 
-    train_ds, val_ds, classes = load_datasets(args.data_dir, args.train_split)
+    if args.csv:
+        if not args.img_dir:
+            raise ValueError("--img_dir is required when using --csv")
+        train_ds, val_ds, classes = load_datasets(
+            train_split=args.train_split,
+            csv_path=args.csv,
+            img_dir=args.img_dir,
+        )
+    else:
+        train_ds, val_ds, classes = load_datasets(
+            data_dir=args.data_dir,
+            train_split=args.train_split,
+        )
+
+    # pin_memory only benefits CUDA (pinned CPU→GPU transfers); it wastes memory on CPU-only devices
+    use_pin_memory = torch.cuda.is_available()
     train_loader = DataLoader(train_ds, batch_size=args.batch_size,
-                              shuffle=True,  num_workers=args.workers, pin_memory=True)
+                              shuffle=True,  num_workers=args.workers, pin_memory=use_pin_memory)
     val_loader   = DataLoader(val_ds,   batch_size=args.batch_size,
-                              shuffle=False, num_workers=args.workers, pin_memory=True)
+                              shuffle=False, num_workers=args.workers, pin_memory=use_pin_memory)
 
     model = build_model(num_classes=len(classes), freeze_backbone=True).to(device)
     criterion = nn.CrossEntropyLoss()
@@ -204,13 +297,25 @@ def main(args):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train coffee bean defect detector")
-    parser.add_argument("--data_dir",    default="data",     help="Root data dir with defect/ and good/ subfolders")
+    parser = argparse.ArgumentParser(description="Train coffee bean defect classifier")
+    # Folder-mode arguments
+    parser.add_argument("--data_dir",    default="data",
+                        help="Root data dir with one subfolder per class (folder mode)")
+    # CSV-mode arguments
+    parser.add_argument("--csv",         default=None,
+                        help="Path to CSV annotation file (CSV mode)")
+    parser.add_argument("--img_dir",     default=None,
+                        help="Flat image directory to use with --csv")
+    # Shared arguments
     parser.add_argument("--output_dir",  default="output",   help="Where to save model and plots")
-    parser.add_argument("--epochs",      type=int, default=15)
-    parser.add_argument("--batch_size",  type=int, default=32)
+    parser.add_argument("--epochs",      type=int,   default=15)
+    parser.add_argument("--batch_size",  type=int,   default=32,
+                        help="Mini-batch size (use 16 on RPi4 to stay within 4 GB RAM)")
+
     parser.add_argument("--lr",          type=float, default=1e-3)
-    parser.add_argument("--train_split", type=float, default=0.8, help="Fraction of data used for training")
-    parser.add_argument("--workers",     type=int, default=4, help="DataLoader worker processes")
+    parser.add_argument("--train_split", type=float, default=0.8,
+                        help="Fraction of data used for training")
+    parser.add_argument("--workers",     type=int,   default=2,
+                        help="DataLoader worker processes (2 is safe on RPi4; 4 can cause OOM)")
     args = parser.parse_args()
     main(args)

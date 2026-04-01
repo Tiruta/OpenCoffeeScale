@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "Coffee Bean Defect Detector",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["coffee-bean-defect-detector/app.py"],
+      "port": 7860
+    }
+  ]
+}
